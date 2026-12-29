@@ -76,7 +76,7 @@ def bar_chart(table, title, path, ylabel="default rate (%)"):
 
 def logistic_baseline(d):
     from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import roc_auc_score
+    from sklearn.metrics import roc_auc_score, roc_curve
     from sklearn.model_selection import train_test_split
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
@@ -89,8 +89,42 @@ def logistic_baseline(d):
     model.fit(Xtr, ytr)
     prob = model.predict_proba(Xte)[:, 1]
     auc = roc_auc_score(yte, prob)
+    fpr, tpr, _ = roc_curve(yte, prob)
+    ks = float((tpr - fpr).max())
     coef = pd.Series(model.named_steps["logisticregression"].coef_[0], index=X.columns).sort_values()
-    return auc, coef
+    return auc, ks, coef, yte.to_numpy(), prob
+
+
+def decile_table(y_true, prob):
+    """按预测违约概率从高到低分 10 档：每档的样本数、实际违约率、累计抓到的违约占比。"""
+    d = pd.DataFrame({"y": np.asarray(y_true), "p": np.asarray(prob)})
+    d["decile"] = 10 - pd.qcut(d["p"].rank(method="first"), 10, labels=False).astype(int)  # 1 = 风险最高
+    t = d.groupby("decile")["y"].agg(count="count", bad="sum", bad_rate="mean")
+    t["capture"] = t["bad"].cumsum() / t["bad"].sum()
+    t["bad_rate"] = (t["bad_rate"] * 100).round(1)
+    t["capture"] = (t["capture"] * 100).round(1)
+    return t
+
+
+def lift_chart(table, path):
+    fig, ax1 = plt.subplots(figsize=(8, 4.4))
+    x = np.arange(len(table))
+    ax1.bar(x, table["bad_rate"].values, color="tab:blue", alpha=0.85)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(["d{}".format(i) for i in table.index])
+    ax1.set_xlabel("decile of predicted default probability (d1 = highest risk)")
+    ax1.set_ylabel("actual default rate (%)")
+    ax1.grid(axis="y", alpha=0.3)
+    for i, v in enumerate(table["bad_rate"].values):
+        ax1.text(i, v + 1, "{:.0f}%".format(v), ha="center", fontsize=8)
+    ax2 = ax1.twinx()
+    ax2.plot(x, table["capture"].values, color="tab:red", marker="o")
+    ax2.set_ylabel("cumulative captured defaults (%)")
+    ax2.set_ylim(0, 105)
+    ax1.set_title("logistic baseline on test set: default rate by score decile")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
 
 
 def main():
@@ -136,10 +170,15 @@ def main():
     print("\n性别（1 男 2 女）：")
     print(sex.to_string())
 
-    auc, coef = logistic_baseline(d)
-    print("\n逻辑回归（7:3 分层切分，随机种子 42）测试集 AUC: {:.4f}".format(auc))
+    auc, ks, coef, y_test, prob = logistic_baseline(d)
+    print("\n逻辑回归（7:3 分层切分，随机种子 42）测试集 AUC: {:.4f}  KS: {:.4f}".format(auc, ks))
     print("系数绝对值最大的 6 个（标准化后）：")
     print(coef.reindex(coef.abs().sort_values(ascending=False).index[:6]).round(2).to_string())
+
+    deciles = decile_table(y_test, prob)
+    print("\n按预测概率分 10 档（d1 风险最高）：")
+    print(deciles.to_string())
+    lift_chart(deciles, CHARTS / "05_lift_by_decile.png")
 
 
 if __name__ == "__main__":
